@@ -177,7 +177,10 @@ distortion is measured and disclosed, never silently "corrected."
 
 - Costs are counterfactual metered API pricing (`pricing.json`, editable, dated, with a source
   URL), not your bill. Modeled savings are an upper bound to investigate, not proven wins:
-  validate after you change the workflow. The efficiency grade is a heuristic, labeled as such
+  validate after you change the workflow. For each call, the estimate converts at most the
+  lost cache hits from writes to reads, proportionally across write durations. A cheaper
+  model earns only the extra savings at that same cache hit pattern. Real cache behavior
+  can change when switching models. The efficiency grade is a heuristic, labeled as such
   with its scoring rubric in the report.
 - Below the run floor, per-run numbers are shown and no median is claimed anywhere. The standing
   overhead check uses only runs that started their session, because a mid-session invocation
