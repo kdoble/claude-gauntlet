@@ -668,14 +668,19 @@ def price_for(model, pricing):
 def step_cost(step, pricing):
     """(estimated_dollars, dollars_without_caching) for one step."""
     p, _ = price_for(step.model, pricing)
+    no_cache = (step.context_total * p["input"] + step.out * p["output"]) / 1e6
+    return _priced_cost(step, pricing, p), no_cache
+
+
+def _priced_cost(step, pricing, p, reuse=0):
+    """Price one scenario. Restored hits replace writes in proportion to their TTL mix."""
     rd = p.get("cache_read_multiplier", pricing["cache_read_multiplier"])
     w5 = p.get("cache_write_5m_multiplier", pricing["cache_write_5m_multiplier"])
     w1 = p.get("cache_write_1h_multiplier", pricing["cache_write_1h_multiplier"])
-    cost = (step.inp * p["input"] + step.out * p["output"]
-            + step.ccr * p["input"] * rd
-            + step.cc5 * p["input"] * w5 + step.cc1 * p["input"] * w1) / 1e6
-    no_cache = (step.context_total * p["input"] + step.out * p["output"]) / 1e6
-    return cost, no_cache
+    remaining = 1 - reuse / step.cache_write if step.cache_write else 1
+    return (step.inp * p["input"] + step.out * p["output"]
+            + (step.ccr + reuse) * p["input"] * rd
+            + remaining * (step.cc5 * p["input"] * w5 + step.cc1 * p["input"] * w1)) / 1e6
 
 
 def run_totals(run, pricing):
@@ -808,31 +813,44 @@ def diagnose(runs, m, pricing, checklist, shared=False):
         saving="Each avoided re-read saves the file's tokens plus one extra billed turn." if total_rereads else None))
 
     # 2. Cache breakage: cache_read collapses vs the prior step mid-run.
+    # Price the cache and model checks together. Attribute the cache benefit
+    # first and only the incremental benefit of a model change to the latter.
     breaks, rewarm_tokens, rewarm_usd, bx = 0, 0, 0.0, None
+    over, over_saving, ox = 0, 0.0, None
+    cheap_m = _cheapest_model(pricing)
     for pi, r in enumerate(runs):
         cr = per[pi]["cr_series"]
-        # start at k=1 so the step0->step1 transition is checked; step 0's cache-read is
-        # the standing floor and a collapse right after it is the most telling break (A3).
-        for k in range(1, len(cr)):
-            if cr[k - 1] > 50_000 and cr[k] < cr[k - 1] * 0.5:
+        for k, st in enumerate(r.steps):
+            reuse = 0
+            if k and cr[k - 1] > 50_000 and cr[k] < cr[k - 1] * 0.5:
                 breaks += 1
-                st = r.steps[k]
-                rewarm_tokens += st.cache_write
-                # Cache writes bill at a known multiple of the input rate, and those
-                # multipliers are already in pricing.json, so this re-warm IS priceable
-                # with data in hand. Same formula step_cost uses, so it cannot drift.
-                p, _ = price_for(st.model, pricing)
-                w5 = p.get("cache_write_5m_multiplier", pricing["cache_write_5m_multiplier"])
-                w1 = p.get("cache_write_1h_multiplier", pricing["cache_write_1h_multiplier"])
-                rewarm_usd += (st.cc5 * p["input"] * w5 + st.cc1 * p["input"] * w1) / 1e6
+                reuse = min(st.cache_write, cr[k - 1] - cr[k])
+                rewarm_tokens += reuse
                 if bx is None:
                     bx = (st.idx, cr[k - 1], cr[k])
+            p, _ = price_for(st.model, pricing)
+            mechanical = p["input"] > cheap_m["input"] * 1.5 and 0 < st.out < mech_tok
+            if not (reuse or mechanical):
+                continue
+            original = _priced_cost(st, pricing, p)
+            warm = min(original, _priced_cost(st, pricing, p, reuse))
+            alternative = warm
+            if mechanical:
+                over += 1
+                alternative = min(warm, _priced_cost(st, pricing, cheap_m, reuse))
+                if ox is None:
+                    ox = (st.idx, p["label"], st.out)
+            net = original - alternative
+            cache_benefit = original - warm
+            rewarm_usd += cache_benefit
+            over_saving += net - cache_benefit
     findings.append(_finding(
         "cache_break", "Cache invalidation mid-run", breaks > 0,
         fired_msg=(f"{breaks} step(s) where the cached prefix collapsed and was re-paid"
                    + (f"; first at step {bx[0]} ({bx[1]:,}->{bx[2]:,} cache-read tok)" if bx else "")),
         clean_msg="The cache prefix held across each run; no mid-run re-warm detected.",
-        saving=(f"~{rewarm_tokens:,} cache-write tokens re-paid"
+        saving_usd=rewarm_usd,
+        saving=(f"~{rewarm_tokens:,} write tokens potentially reusable as cache hits"
                 + (f" ({fmt_usd(rewarm_usd)})" if rewarm_usd >= 0.01 else "")
                 + "; stabilize prompt order to avoid."
                 if rewarm_tokens else None)))
@@ -859,25 +877,13 @@ def diagnose(runs, m, pricing, checklist, shared=False):
                 if heavy else None)))
 
     # 4. Model over-provisioning: premium tier doing mechanical (tiny-output) turns.
-    over, over_saving, ox = 0, 0.0, None
-    cheap_m = _cheapest_model(pricing)     # real cheapest model: use its OWN output rate (A4)
-    cheap = cheap_m["input"]
-    for r in runs:
-        for s in r.steps:
-            p, _ = price_for(s.model, pricing)
-            if p["input"] > cheap * 1.5 and s.out and s.out < mech_tok:
-                over += 1
-                cur = step_cost(s, pricing)[0]
-                alt = (s.context_total * cheap_m["input"] + s.out * cheap_m["output"]) / 1e6
-                over_saving += max(0.0, cur - alt)
-                if ox is None:
-                    ox = (s.idx, p["label"], s.out)
     findings.append(_finding(
         "model_tier", "Premium model on mechanical turns", over > 0,
         fired_msg=(f"{over} premium-tier turn(s) produced under {mech_tok} output tokens"
                    + (f"; e.g. step {ox[0]} on {ox[1]} emitted {ox[2]} tok" if ox else "")),
         clean_msg="No expensive-tier call was doing trivial mechanical work.",
-        saving=(f"~${over_saving:,.2f} across observed runs if those turns ran on {cheap_m['label']}."
+        saving_usd=over_saving,
+        saving=(f"~${over_saving:,.2f} additional savings on {cheap_m['label']} assuming the same cache hits."
                 if over_saving > 0.01 else None)))
 
     # 5. Chatty turns: long chains of small single-tool steps (batching was possible).
@@ -970,9 +976,9 @@ def _cheapest_model(pricing):
     return min(cands, key=lambda p: p["input"])
 
 
-def _finding(key, title, fired, fired_msg, clean_msg, saving):
+def _finding(key, title, fired, fired_msg, clean_msg, saving, saving_usd=0.0):
     return {"key": key, "title": title, "fired": bool(fired),
-            "msg": fired_msg if fired else clean_msg, "saving": saving}
+            "msg": fired_msg if fired else clean_msg, "saving": saving, "saving_usd": saving_usd}
 
 
 def recommendations(findings, m):
@@ -986,7 +992,7 @@ def recommendations(findings, m):
         if not f:
             continue
         recs.append({"title": _REC_TITLE.get(k, f["title"]),
-                     "why": f["msg"], "saving": f["saving"]})
+                     "why": f["msg"], "saving": f["saving"], "saving_usd": f["saving_usd"]})
     return recs
 
 
@@ -1511,9 +1517,8 @@ def render(target, m, runs, findings, recs, pricing, shared=False,
     # same runs, not one run's median. Dividing a total by a per-run median compares two
     # different units; it read as a plausible 93% until a correctly-priced check pushed it
     # to 2373% and exposed it. (Found while fixing issue #1; present since 0.1.0.)
-    combined = sum(_saving_usd(r["saving"]) for r in recs)
-    med_cost = m["cost"]["median"] or 1
-    observed_spend = sum(p["cost"] for p in m["per_run"]) or (med_cost * max(m["n_runs"], 1))
+    combined = sum(r["saving_usd"] for r in recs)
+    observed_spend = sum(p["cost"] for p in m["per_run"])
     pct = combined / observed_spend if observed_spend else 0
 
     # Tokens lead by default: on a flat subscription the token/context budget is the scarce
@@ -1611,7 +1616,7 @@ def render(target, m, runs, findings, recs, pricing, shared=False,
 
     recs_html = []
     for i, r in enumerate(recs):
-        amt = _saving_usd(r["saving"])
+        amt = r["saving_usd"]
         amt_html = (f"<div class='rec-save'><div class='amt'>~{fmt_usd(amt)}</div>"
                     f"<div class='lbl'>across runs</div></div>") if amt else \
                    ("<div class='rec-save'><div class='amt'>&mdash;</div>"
@@ -1626,7 +1631,7 @@ def render(target, m, runs, findings, recs, pricing, shared=False,
     if combined > 0.01:
         # Say plainly which fired checks are NOT in this number. A combined figure that
         # silently omits its own biggest finding understates the report. (Issue #1.)
-        unpriced = [r["title"] for r in recs if _saving_usd(r["saving"]) <= 0]
+        unpriced = [r["title"] for r in recs if r["saving_usd"] <= 0]
         not_priced = (" Not included: " + esc("; ".join(unpriced))
                       + ", whose savings are measured in tokens, not dollars."
                       if unpriced else "")
@@ -1634,7 +1639,8 @@ def render(target, m, runs, findings, recs, pricing, shared=False,
                      f"<b>~{fmt_usd(combined)} across the {n} runs observed</b> · roughly "
                      f"<b>{pct:.0%}</b> of the {fmt_usd(observed_spend)} observed across them, "
                      f"as a modeled upper bound. "
-                     f"Validate after changing the workflow.{not_priced}</div>")
+                     f"The estimate prices restored cache hits first, then any additional model "
+                     f"savings assuming the same hit pattern. Validate after changing the workflow.{not_priced}</div>")
 
     privacy = ("<b>Shared report.</b> Project names, file basenames, and custom tool names are "
                "aliased, and this variant passed the leak guard before it was written. It is "
@@ -1782,14 +1788,6 @@ def _split_unit(s):
         if s.endswith(u):
             return f"{s[:-1]}<span class='u'>{u}</span>"
     return s
-
-
-def _saving_usd(saving):
-    """Pull the first ~$N.NN dollar figure out of a saving string, else 0.0."""
-    if not saving:
-        return 0.0
-    mt = re.search(r"\$([0-9][0-9,]*\.?[0-9]*)", saving)
-    return float(mt.group(1).replace(",", "")) if mt else 0.0
 
 
 def _saving_amt(saving):

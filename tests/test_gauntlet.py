@@ -965,6 +965,30 @@ class HardeningAndHonesty(unittest.TestCase):
         run = g.Run("agent-x", "proj", "p")
         self.assertEqual(run.self_share, 1.0)   # no steps -> no false tail flag
 
+    def test_combined_savings_count_each_call_once(self):
+        # The same 80k writes used to earn both $0.50 and $0.42, yielding 170%.
+        for overlap in (True, False):
+            with self.subTest(overlap=overlap):
+                lines = [_invoke_line("cachey"),
+                         _usage_line("a", "claude-opus", ccr=80000, out=100),
+                         _usage_line("b", "claude-opus", cc5=80000, out=10 if overlap else 100)]
+                if not overlap:
+                    lines.append(_usage_line("c", "claude-opus", inp=80000, out=10))
+                runs = [g.trace_run(lines, "s", "p", "f")]
+                m = g.measure(runs, PRICING)
+                findings = g.diagnose(runs, m, PRICING, {})
+                recs = g.recommendations(findings, m)
+                report = g.render("cachey", m, runs, findings, recs, PRICING)
+                self.assertNotIn("170%", report)
+                # Opus write -> read saves $0.46. Changing model then saves
+                # $0.0322 on warm tokens or $0.3202 on independent input.
+                expected = 0.4922 if overlap else 0.7802
+                self.assertAlmostEqual(sum(r["saving_usd"] for r in recs), expected)
+                self.assertIn(f"~${expected:.2f} across the 1 runs", report)
+                if overlap:
+                    self.assertAlmostEqual(m["per_run"][0]["cost"], 0.54275)
+                    self.assertIn(">91%</b>", report)
+
     def test_cache_rewarm_carries_dollars_into_combined_total(self):
         """KNOWN-BAD ARTIFACT: a run with a large mid-run cache collapse. Before v0.2.0
         cache_break's saving was tokens-only, so _saving_usd returned 0.0 and the
@@ -981,9 +1005,9 @@ class HardeningAndHonesty(unittest.TestCase):
         findings = g.diagnose(runs, m, PRICING, {})
         cb = next(f for f in findings if f["key"] == "cache_break")
         self.assertTrue(cb["fired"])
-        # 400k cache-write tok on Opus at 1.25x the $5/MTok input rate = $2.50
-        self.assertAlmostEqual(g._saving_usd(cb["saving"]), 2.50, places=2)
-        self.assertGreater(g._saving_usd(cb["saving"]), 0.0)  # the v0.1.0 failure mode
+        # Only the 399k lost hits can replace writes. Reuse still incurs a read charge.
+        self.assertAlmostEqual(cb["saving_usd"], 399000 * (1.25 - 0.1) * 5 / 1e6)
+        self.assertIn("$2.29", cb["saving"])
 
     def test_combined_total_names_what_it_does_not_price(self):
         """The combined figure must disclose the fired checks it excludes, rather than
