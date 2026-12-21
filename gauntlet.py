@@ -16,7 +16,9 @@ import datetime
 import glob
 import html
 import json
+import ntpath
 import os
+import posixpath
 import re
 import shutil
 import statistics
@@ -153,7 +155,7 @@ class Step:
     check and the internal trace); it never holds file contents.
     """
     __slots__ = ("idx", "model", "inp", "cc5", "cc1", "ccr", "out", "ts",
-                 "tools", "read_targets", "injected_bytes", "spawns_agent")
+                 "tools", "read_targets", "read_ids", "injected_bytes", "spawns_agent")
 
     def __init__(self, idx, model, ts):
         self.idx = idx
@@ -162,6 +164,7 @@ class Step:
         self.inp = self.cc5 = self.cc1 = self.ccr = self.out = 0
         self.tools = []
         self.read_targets = []
+        self.read_ids = []  # run-local integers, one per basename in read_targets
         self.injected_bytes = 0        # size of tool_results consumed after this step
         self.spawns_agent = False
 
@@ -524,6 +527,7 @@ def trace_run(span_lines, session, project, path):
     """
     run = Run(session, project, path)
     seen_ids = set()
+    read_index = {}  # path and range identities live only for this trace
     cur = None                       # the step currently collecting injected results
     for line in span_lines:
         if not line.strip():
@@ -557,7 +561,7 @@ def trace_run(span_lines, session, project, path):
         if mid is not None and mid in seen_ids:
             # same API call, another content block: still collect its tool_use names
             if cur is not None and isinstance(content, list):
-                _collect_tools(content, cur)
+                _collect_tools(content, cur, read_index)
             continue
         if mid is not None:
             seen_ids.add(mid)
@@ -583,7 +587,7 @@ def trace_run(span_lines, session, project, path):
             step.ccr = _safe_int(usage.get("cache_read_input_tokens"))
             step.out = _safe_int(usage.get("output_tokens"))
             if isinstance(content, list):
-                _collect_tools(content, step)
+                _collect_tools(content, step, read_index)
         except Exception:
             run.parse_errors += 1
             continue
@@ -600,7 +604,7 @@ def _safe_int(v):
         return 0
 
 
-def _collect_tools(content, step):
+def _collect_tools(content, step, read_index):
     """Record tool names, Read basenames, and Agent/Task spawns on this step."""
     for b in content:
         if not (isinstance(b, dict) and b.get("type") == "tool_use"):
@@ -610,9 +614,18 @@ def _collect_tools(content, step):
         if name in ("Agent", "Task"):
             step.spawns_agent = True
         if name == "Read":
-            fp = (b.get("input") or {}).get("file_path")
+            args = b.get("input")
+            fp = args.get("file_path") if isinstance(args, dict) else None
             if isinstance(fp, str) and fp:
-                step.read_targets.append(os.path.basename(fp))
+                # Transcripts may come from another OS. Normalize lexically,
+                # without opening the referenced files or resolving symlinks.
+                windows = bool(ntpath.splitdrive(fp)[0]) or ("\\" in fp and not fp.startswith("/"))
+                paths = ntpath if windows else posixpath
+                path = paths.normpath(fp)
+                span = json.dumps([args.get(k) for k in ("offset", "limit", "pages")])
+                key = (windows, paths.normcase(path), span)
+                step.read_ids.append(read_index.setdefault(key, len(read_index)))
+                step.read_targets.append(paths.basename(path))
 
 
 # ------------------------------------------------------------------ pricing
@@ -805,14 +818,14 @@ def diagnose(runs, m, pricing, checklist, shared=False):
     lean_out = ck.get("lean_output_share", 0.06)
     simple_max = ck.get("simple_workflow_max_steps", 6)
 
-    # 1. Re-read waste: same file Read 2+ times inside one run.
+    # 1. Re-read waste: same normalized path and range inside one run.
     total_rereads, ex = 0, None
     for r in runs:
         counts = {}
         for s in r.steps:
-            for t in s.read_targets:
-                counts[t] = counts.get(t, 0) + 1
-        for name, c in counts.items():
+            for rid, name in zip(s.read_ids, s.read_targets):
+                counts[rid] = (name, counts.get(rid, (None, 0))[1] + 1)
+        for name, c in counts.values():
             if c >= 2:
                 total_rereads += (c - 1)
                 # capture an example only for the internal report; a shared report
@@ -823,7 +836,7 @@ def diagnose(runs, m, pricing, checklist, shared=False):
         "re_read", "Repeated file reads", total_rereads > 0,
         fired_msg=(f"{total_rereads} redundant file read(s) across {len(runs)} runs"
                    + (f"; e.g. {ex[0]} read {ex[1]}x in one run" if ex else "")),
-        clean_msg="No file was read more than once within a run.",
+        clean_msg="No matching file and range were read twice within a run.",
         saving="Each avoided re-read saves the file's tokens plus one extra billed turn." if total_rereads else None))
 
     # 2. Cache breakage: cache_read collapses vs the prior step mid-run.

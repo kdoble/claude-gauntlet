@@ -99,7 +99,9 @@ hand you a shareable artifact plus a before/after baseline to prove a change wor
    overhead floor marked.
 4. **Efficiency flags**: eight waste checks (repeated reads, cache breakage, heavy recon in
    main context, premium models on mechanical turns, chatty chains, standing overhead, output
-   verbosity, workflow shape). Each fires with evidence or reports clean.
+  verbosity, workflow shape). Repeated reads must match the normalized path, offset,
+  limit and page selection. Full paths stay in memory only while tracing each run.
+  The report shows basenames internally and hides them in shared mode.
 5. **Ranked opportunities to investigate**, biggest lever first. These are heuristics, not
    proven wins (a short turn is not proof it was mechanical); validate after you change the
    workflow. The tool never rewrites your skill.
