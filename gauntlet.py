@@ -1873,18 +1873,32 @@ def _write_text(path, text):
 
 
 # ------------------------------------------------------------------ RUN FILTER
+def _run_start_utc(run):
+    """Order known instants after malformed or absent timestamps on every host."""
+    ts = run.start_ts
+    if isinstance(ts, str):
+        try:
+            # Python 3.9 and 3.10 require an explicit offset for UTC.
+            instant = datetime.datetime.fromisoformat(ts[:-1] + "+00:00" if ts.endswith("Z") else ts)
+            if instant.tzinfo is None:
+                instant = instant.replace(tzinfo=datetime.timezone.utc)
+            return instant.astimezone(datetime.timezone.utc)
+        except (ValueError, OverflowError):
+            pass
+    return datetime.datetime.min.replace(tzinfo=datetime.timezone.utc)
+
+
 def filter_runs(runs, since=None, last=None):
     """Narrow the discovered runs so an audit can measure only the runs that matter (e.g.
     the ones after a fix). `since` keeps runs on/after an ISO date; `last` keeps the N most
-    recent by day. Returns (kept_runs, note_or_None); the note is disclosed in the report."""
+    recent by timestamp. Returns (kept_runs, note_or_None); the note is disclosed in the report."""
     if not since and last is None:
         return list(runs), None
     kept = list(runs)
     if since:
         kept = [r for r in kept if r.day and r.day >= since]
     if last is not None:
-        kept = sorted(kept, key=lambda r: (r.day or ""), reverse=True)[:max(0, last)]
-        kept = sorted(kept, key=lambda r: (r.day or ""))
+        kept = sorted(kept, key=_run_start_utc)[-last:] if last > 0 else []
     bits = []
     if since:
         bits.append(f"since {since}")
@@ -1937,7 +1951,7 @@ def _fired_keys(findings):
             if isinstance(f, dict) and f.get("fired") and f.get("key") != "shape"}
 
 
-def compare_baseline(prior, m, findings):
+def compare_baseline(prior, m, findings, *, workflow=None):
     """Diff a prior --json blob against the current audit. Raises ValueError on a schema
     mismatch or a baseline that is not a JSON object (never compare incomparable layouts).
     Every field is type-validated: a user hand-edits their baseline, so a fat-fingered value
@@ -1947,6 +1961,8 @@ def compare_baseline(prior, m, findings):
     if prior.get("schema_version") != JSON_SCHEMA_VERSION:
         raise ValueError(f"baseline schema_version {prior.get('schema_version')!r} "
                          f"!= this tool's {JSON_SCHEMA_VERSION}; re-record the baseline")
+    if workflow is not None and (prior.get("skill"), prior.get("kind")) != workflow:
+        raise ValueError("baseline must match the current workflow name and kind (skill or agent)")
     pm = prior.get("medians")
     pm = pm if isinstance(pm, dict) else {}
     cur = {k: m[k]["median"] for k in ("steps", "tokens", "cost", "cache_hit")}
@@ -2172,7 +2188,8 @@ def _run(args, ap):
     baseline = None
     if args.baseline and runs:
         try:
-            baseline = compare_baseline(load_json(args.baseline), m, findings)
+            baseline = compare_baseline(load_json(args.baseline), m, findings,
+                                        workflow=(target, "agent" if is_agent else "skill"))
         except (ValueError, OSError, json.JSONDecodeError, TypeError,
                 AttributeError, IndexError, KeyError) as e:
             print(f"error: cannot compare baseline: {e}", file=sys.stderr)

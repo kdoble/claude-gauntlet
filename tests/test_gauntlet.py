@@ -658,6 +658,18 @@ class CliFeatures(unittest.TestCase):
             self.assertEqual(len(kept3), 3)
             self.assertIsNone(note3)
 
+    def test_last_uses_full_timestamp_and_offsets(self):
+        runs = []
+        for session, start in (("early", "2026-07-20T09:00:00Z"),
+                               ("later", "2026-07-20T17:00:00.500Z"),
+                               ("latest", "2026-07-20T13:00:00.750-04:00"),
+                               ("unknown", "not-a-date")):
+            run = g.Run(session, "p", "f")
+            run.start_ts = start
+            runs.append(run)
+        self.assertEqual(g.filter_runs(runs[:2], last=1)[0], [runs[1]])
+        self.assertEqual(g.filter_runs(runs, last=2)[0], runs[1:3])
+
     def test_filter_edge_cases_are_safe(self):
         # invalid/boundary filters must never crash; they yield a safe empty-or-full set.
         with tempfile.TemporaryDirectory() as d:
@@ -714,6 +726,21 @@ class FleetAndBaseline(unittest.TestCase):
             self._two_skills(d)
             rc = g.main(["--all", "--claude-dir", d])
             self.assertEqual(rc, 0)
+
+    def test_cli_baseline_requires_same_name_and_kind(self):
+        with tempfile.TemporaryDirectory() as d:
+            self._two_skills(d)
+            args = ["--claude-dir", d, "--out", os.path.join(d, "report.html")]
+            path = os.path.join(d, "prior.json")
+            self.assertEqual(g.main(args + ["--skill", "alpha", "--json", path]), 0)
+            self.assertEqual(g.main(args + ["--skill", "alpha", "--baseline", path]), 0)
+            self.assertEqual(g.main(args + ["--skill", "beta", "--baseline", path]), 2)
+            prior = _load(path)
+            for kind in ("agent", None):
+                prior["kind"] = kind
+                with open(path, "w", encoding="utf-8") as fh:
+                    json.dump(prior, fh)
+                self.assertEqual(g.main(args + ["--skill", "alpha", "--baseline", path]), 2)
 
     def test_baseline_diff(self):
         cur_findings = [{"key": "shape", "fired": False},
