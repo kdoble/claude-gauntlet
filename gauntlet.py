@@ -400,8 +400,8 @@ def find_agent_runs(target, claude_dir):
                 lines = fh.readlines()
         except OSError:
             continue
-        spawn_ids = {}          # tool_use_id -> True for target spawns
-        agent_files = []
+        spawn_ids = set()
+        agent_files = {}        # tool_use_id -> matched transcript ID
         for line in lines:
             if "subagent_type" not in line and "agentId" not in line:
                 continue
@@ -409,23 +409,37 @@ def find_agent_runs(target, claude_dir):
                 o = json.loads(line)
             except (json.JSONDecodeError, ValueError):
                 continue
-            content = ((o.get("message") or {}).get("content"))
-            if isinstance(content, list):
-                for b in content:
-                    if not isinstance(b, dict):
-                        continue
-                    if (b.get("type") == "tool_use" and b.get("name") in ("Agent", "Task")
-                            and str((b.get("input") or {}).get("subagent_type", "")).lower() == tl):
-                        spawn_ids[b.get("id")] = True
-                    if b.get("type") == "tool_result" and b.get("tool_use_id") in spawn_ids:
-                        mt = re.search(r"agentId[\"\\:\s]+([A-Za-z0-9]+)",
-                                       json.dumps(b.get("content", "")))
-                        if mt:
-                            agent_files.append(mt.group(1))
-            tur = o.get("toolUseResult")
-            if isinstance(tur, dict) and tur.get("agentId") and spawn_ids:
-                agent_files.append(str(tur["agentId"]))
-        for aid in dict.fromkeys(agent_files):
+            msg = o.get("message") if isinstance(o, dict) else None
+            content = msg.get("content") if isinstance(msg, dict) else None
+            if not isinstance(content, list):
+                continue
+            results = []
+            for b in content:
+                if not isinstance(b, dict):
+                    continue
+                tid = b.get("id")
+                args = b.get("input")
+                if (b.get("type") == "tool_use" and b.get("name") in ("Agent", "Task")
+                        and isinstance(tid, str) and tid and isinstance(args, dict)
+                        and str(args.get("subagent_type", "")).lower() == tl):
+                    spawn_ids.add(tid)
+                if b.get("type") == "tool_result":
+                    results.append(b)
+            # Envelope metadata is ambiguous if several results share this line.
+            # In that case use only the agent ID inside each matched result.
+            meta = o.get("toolUseResult") if len(results) == 1 else None
+            for b in results:
+                tid = b.get("tool_use_id")
+                if not isinstance(tid, str) or tid not in spawn_ids or tid in agent_files:
+                    continue
+                aid = meta.get("agentId") if isinstance(meta, dict) else None
+                if not aid:
+                    mt = re.search(r"agentId[\"\\:\s]+([A-Za-z0-9_-]+)",
+                                   json.dumps(b.get("content", "")))
+                    aid = mt.group(1) if mt else None
+                if isinstance(aid, str) and re.fullmatch(r"[A-Za-z0-9_-]+", aid):
+                    agent_files[tid] = aid
+        for aid in dict.fromkeys(agent_files.values()):
             apath = os.path.join(os.path.dirname(path), session, "subagents",
                                  f"agent-{aid}.jsonl")
             if not os.path.exists(apath):
