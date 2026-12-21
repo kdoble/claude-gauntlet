@@ -104,7 +104,9 @@ hand you a shareable artifact plus a before/after baseline to prove a change wor
    workflow. The tool never rewrites your skill.
 
 Measured a change? `--baseline prior.json` diffs a saved `--json` output against the current
-run and shows what moved. `--since` and `--last` narrow the audit to the runs after a fix.
+run and shows what moved. The baseline must match the current name, kind (skill or agent)
+and schema. `--since` filters by recorded calendar date. `--last` compares full timestamps
+in UTC, treating missing offsets as UTC and sorting undated runs before dated runs.
 
 ## Audit it yourself
 
