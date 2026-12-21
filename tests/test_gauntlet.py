@@ -327,6 +327,32 @@ class FabricationGuards(unittest.TestCase):
 
 
 class AgentRuns(unittest.TestCase):
+    def test_parallel_agents_own_only_matching_results(self):
+        def spawn(name, tid):
+            return {"type": "tool_use", "name": "Agent", "id": tid,
+                    "input": {"subagent_type": name}}
+
+        def result(tid, aid):
+            event = json.loads(_result_line(tid, "done"))
+            event["toolUseResult"] = {"agentId": aid}
+            return json.dumps(event)
+
+        calls = [spawn("researcher", "t1"), spawn("other", "t2"), spawn("researcher", None)]
+        lines = [json.dumps({"type": "assistant", "message": {"content": calls}}),
+                 result("t2", "b2"), result(None, "unknown"), result("t1", "a1"),
+                 result("t1", "a1"), result("unrelated", "unknown")]
+        with tempfile.TemporaryDirectory() as d:
+            _write_session(d, "parallel", lines)
+            subdir = os.path.join(d, "proj-a", "parallel", "subagents")
+            os.makedirs(subdir)
+            for aid, tokens in (("a1", 100), ("b2", 9900), ("unknown", 1234)):
+                with open(os.path.join(subdir, f"agent-{aid}.jsonl"), "w", encoding="utf-8") as fh:
+                    fh.write(_usage_line(aid, "claude-sonnet", inp=tokens))
+            for name, expected in (("researcher", 100), ("other", 9900)):
+                with self.subTest(name=name):
+                    runs = g.find_agent_runs(name, d)
+                    self.assertEqual([r.steps[0].inp for r in runs], [expected])
+
     def test_agent_spawn_traced_from_subagent_file(self):
         # parent session spawns subagent_type=researcher; the agent's own transcript
         # holds its steps; find_agent_runs must trace THAT file as one run.
