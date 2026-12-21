@@ -1909,9 +1909,10 @@ def filter_runs(runs, since=None, last=None):
 
 
 # ------------------------------------------------------------------ FLEET / BASELINE
-def audit_all(claude_dir, pricing, checklist):
+def audit_all(claude_dir, pricing, checklist, *, raw_ranking=False):
     """Measure every auditable skill and agent, so a user knows what to audit first.
-    Returns rows sorted worst-first by median tokens/run. Reuses find_runs/measure/diagnose,
+    Sort by median tokens/run within each group, separating long conversations by default.
+    Reuses find_runs/measure/diagnose,
     so a row means the same thing a full single-skill audit would."""
     rows = []
     for (name, kind) in find_inventory(claude_dir):
@@ -1929,7 +1930,7 @@ def audit_all(claude_dir, pricing, checklist):
                      "self_share": m["self_share"]["median"],
                      "turns": m["human_turns"]["median"],
                      "tail": m["tail_runs"] > m["n_runs"] / 2})
-    rows.sort(key=lambda r: -r["tokens"])
+    rows.sort(key=lambda r: (r["tail"] and not raw_ranking, -r["tokens"]))
     return rows
 
 
@@ -2081,9 +2082,13 @@ def main(argv=None):
                     help="lead with cost instead of tokens (dollars are counterfactual on a flat plan)")
     ap.add_argument("--all", action="store_true", dest="all_",
                     help="rank every auditable skill and agent by median tokens (what to audit first)")
+    ap.add_argument("--raw-ranking", action="store_true",
+                    help="with --all, include long conversations in the main ranking")
     ap.add_argument("--baseline", default=None, metavar="PRIOR.json",
                     help="diff this audit against a prior --json output (measure a change)")
     args = ap.parse_args(argv)
+    if args.raw_ranking and not args.all_:
+        ap.error("--raw-ranking requires --all")
 
     demo_dir = None
     if args.demo:
@@ -2129,7 +2134,7 @@ def _run(args, ap):
     checklist = load_json(args.checklist) if os.path.exists(args.checklist) else {}
 
     if args.all_:
-        rows = audit_all(args.claude_dir, pricing, checklist)
+        rows = audit_all(args.claude_dir, pricing, checklist, raw_ranking=args.raw_ranking)
         if not rows:
             nf = scan_stats(args.claude_dir)[0]
             print(f"No skill or agent runs found (scanned {nf} transcript file(s)).")
@@ -2137,7 +2142,9 @@ def _run(args, ap):
         w = max(len(r["name"]) for r in rows)
         low = checklist.get("low_self_share", LOW_SELF_SHARE)
         tail_t = checklist.get("tail_turns", TAIL_TURNS)
-        print(f"{'NAME'.ljust(w)}  KIND   RUNS  TOK/RUN   STEPS  $/RUN*  SELF  TURNS  FLAGS")
+        header = f"{'NAME'.ljust(w)}  KIND   RUNS     TOK/RUN   STEPS  $/RUN*  SELF  TURNS  FLAGS"
+        if args.raw_ranking or not rows[0]["tail"]:
+            print(header)
         any_thin = any_tail = False
         for r in rows:
             thin = "" if r["enough"] else "~"
@@ -2145,24 +2152,28 @@ def _run(args, ap):
                 any_thin = True
             tail = "!" if r["tail"] else ""
             if tail:
+                if not any_tail and not args.raw_ranking:
+                    print("\nLong conversations (follow-up work included)")
+                    print(header)
                 any_tail = True
+            tokens = f"{r['tokens']:,}"
             print(f"{r['name'].ljust(w)}  {r['kind']:<5}  {r['n_runs']:>4}  "
-                  f"{fmt_tok(r['tokens']):>6}{thin:<1}  {r['steps']:>5.0f}  "
+                  f"{tokens:>10}{thin:<1}  {r['steps']:>5.0f}  "
                   f"{fmt_usd(r['cost']):>6}  {r['self_share']:>3.0%}  "
                   f"{r['turns']:>4.0f}{tail:<1}  {r['flags']:>5}")
-        print(f"\n{len(rows)} name(s), worst-first by median tokens. Audit one: --skill <name>")
+        print(f"\n{len(rows)} name(s), highest tokens per run first within each group. Audit one: --skill <name>")
         if any_thin:
             print(f"~ = fewer than {checklist.get('min_runs_for_average', MIN_RUNS_FOR_AVERAGE)} "
                   f"runs, so the figure is observed, not a median.")
         print("SELF  = share of the run that ran before you typed again (100% for agents, which\n"
               "        trace their own file). TURNS = your typed turns inside the attributed span.\n"
               "        A run spans from its invocation to the end of the session, so a low SELF\n"
-              "        with high TURNS means the row is measuring a whole conversation, not one\n"
-              "        invocation, and its TOK/RUN is an upper bound rather than the skill's cost.")
+              "        with high TURNS can include later work. TOK/RUN is an upper bound.")
         if any_tail:
             print(f"! = most runs are under {low:.0%} self-contained AND span {tail_t}+ of your "
-                  f"turns.\n    Rank these below their position here; audit them with --skill to "
-                  f"see the real span.")
+                  f"turns.\n    Follow-ups may belong to the workflow. Review the full span with --skill.")
+            if not args.raw_ranking:
+                print("    Use --all --raw-ranking for a single ranking including these conversations.")
         print("* $/run is counterfactual metered cost (pricing.json), not a bill.")
         return 0
 

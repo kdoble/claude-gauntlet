@@ -48,7 +48,8 @@ python gauntlet.py --demo
 Then point it at your own usage:
 
 ```
-python gauntlet.py --all                    # rank every skill/agent by tokens: what to audit first
+python gauntlet.py --all                    # rank workflows, with long conversations listed separately
+python gauntlet.py --all --raw-ranking      # rank all workflows together by tokens per run
 python gauntlet.py --list                   # every auditable name, with run counts
 python gauntlet.py --skill my-skill         # audit one skill
 python gauntlet.py --skill researcher       # agents too (traced from their own transcripts)
@@ -171,9 +172,9 @@ skill that you answer once also reads near 0%, and flagging that would fire on n
 Low `SELF` with high `TURNS` is the real signal that a row is measuring a conversation rather
 than an invocation, and that its tokens/run is an upper bound rather than the skill's own cost.
 
-The span itself is deliberately left alone: a conversational skill legitimately continues across
-follow-up turns, so cutting at the first human turn would under-count those instead. The
-distortion is measured and disclosed, never silently "corrected."
+When a majority of runs meet both thresholds, `--all` shows that workflow in a separate
+Long conversations section. Both sections retain every token because follow-up turns can
+belong to the original work. Use `--all --raw-ranking` to combine them in one ranking.
 
 ## Honesty rules built in
 
