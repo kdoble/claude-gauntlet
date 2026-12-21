@@ -212,6 +212,34 @@ class ChecksFire(unittest.TestCase):
         rr = next(f for f in g.diagnose(runs, m, PRICING, {}) if f["key"] == "re_read")
         self.assertFalse(rr["fired"], "re_read must stay silent when each file read once")
 
+    def test_rereads_require_matching_path_and_range(self):
+        path = "/EastUnit42/RentRoll99.csv"
+        cases = [
+            (path, "/WestUnit43/RentRoll99.csv", {}, {}, False),
+            (path, "/EastUnit42/tmp/../RentRoll99.csv", {}, {}, True),
+            (path, path, {"offset": 1, "limit": 50}, {"offset": 51, "limit": 50}, False),
+            (path, path, {"limit": 50}, {"limit": 100}, False),
+            (path, path, {"pages": "1-5"}, {"pages": "6-10"}, False),
+            (path, path, {"offset": 9}, {"offset": 9}, True),
+            (r"C:\EastUnit42\RentRoll99.csv", "c:/eastunit42/RentRoll99.csv", {}, {}, True),
+        ]
+        for first, second, a, b, repeated in cases:
+            with self.subTest(first=first, second=second, a=a, b=b):
+                lines = [_invoke_line()]
+                for i, (fp, opts) in enumerate(((first, a), (second, b))):
+                    lines.append(_usage_line(str(i), "claude-opus", inp=10, tool="Read",
+                                             tool_input={"file_path": fp, **opts}))
+                runs = self._run_from(lines)
+                m = g.measure(runs, PRICING)
+                findings = g.diagnose(runs, m, PRICING, {}, shared=True)
+                rr = next(f for f in findings if f["key"] == "re_read")
+                self.assertEqual(rr["fired"], repeated)
+                g.redact_for_share(m, runs)
+                report = g.render("underwrite", m, runs, findings,
+                                  g.recommendations(findings, m), PRICING, shared=True)
+                for label in ("EastUnit42", "WestUnit43", "RentRoll99.csv"):
+                    self.assertNotIn(label.lower(), report.lower())
+
     def test_heavy_recon_check_fires(self):
         # a >20k-token tool_result landing in main context (no subagent) must fire.
         big = "x" * (25_000 * 4)  # ~25k tokens by the 4-bytes/token estimate
