@@ -683,6 +683,29 @@ class FleetAndBaseline(unittest.TestCase):
             self.assertGreater(rows[0]["tokens"], rows[1]["tokens"])
             self.assertFalse(rows[0]["enough"])  # 1 run each -> below floor, honest
 
+    def test_all_separates_conversations_without_discarding_tokens(self):
+        import contextlib
+        import io
+
+        with tempfile.TemporaryDirectory() as d:
+            lines = [_invoke_line("chat"), _usage_line("start", "claude-opus", inp=100)]
+            for i in range(6):
+                lines.append(json.dumps({"type": "user", "message": {"content": "follow up"}}))
+                lines.append(_usage_line(str(i), "claude-opus", inp=10000))
+            _write_session(d, "s1", lines)
+            _write_session(d, "s2", [_invoke_line("lean"), _usage_line("short", "claude-opus", inp=5000)])
+            rows = g.audit_all(d, PRICING, {})
+            self.assertEqual([(r["name"], r["tokens"]) for r in rows], [("lean", 5000), ("chat", 60100)])
+            for raw in (False, True):
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    args = ["--all", "--claude-dir", d] + (["--raw-ranking"] if raw else [])
+                    self.assertEqual(g.main(args), 0)
+                table = out.getvalue()
+                self.assertEqual(table.index("chat") < table.index("lean"), raw)
+                self.assertEqual("Long conversations" in table, not raw)
+                self.assertIn("60,100", table)
+
     def test_all_flag_exit_and_output(self):
         with tempfile.TemporaryDirectory() as d:
             self._two_skills(d)
